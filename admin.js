@@ -182,18 +182,59 @@
     }
   }
 
+  // Fetch resiliente com timeout e retry automático para evitar travamento por throttling do Supabase
+  async function fetchJsonWithRetry(url, options = {}, retries = 2, timeoutMs = 15000) {
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetch(url, { ...options, signal: controller.signal });
+        clearTimeout(timer);
+        if (res.ok) {
+          const text = await res.text();
+          try {
+            return JSON.parse(text);
+          } catch (_) {
+            if (attempt === retries) return null;
+          }
+        } else if (res.status < 500 && res.status !== 429) {
+          return null;
+        }
+      } catch (err) {
+        clearTimeout(timer);
+        if (attempt === retries) {
+          console.warn(`Timeout/erro após ${retries + 1} tentativas em ${url}:`, err.message);
+          return null;
+        }
+      }
+      await new Promise(r => setTimeout(r, 800 * (attempt + 1)));
+    }
+    return null;
+  }
+
   async function refreshAllData() {
     try {
       state.isLoading = true;
-      await Promise.all([
-        fetchBanners(),
-        fetchProfessionals(),
-        fetchUsers(),
-        fetchCategories(),
-        fetchSubscriptions(),
-        fetchFeedbacks(),
-        fetchNotifications()
+
+      // Dispara os carregamentos em paralelo de forma independente (renderiza assim que cada um chega)
+      await Promise.allSettled([
+        fetchUsers().then(() => { renderUsers(); renderDashboard(); updateCounters(); }),
+        fetchCategories().then(() => { renderCategories(); updateCounters(); }),
+        fetchBanners().then(() => { renderBanners(); renderDashboard(); updateCounters(); }),
+        fetchSubscriptions().then(() => { renderMonetization(); renderDashboard(); updateCounters(); }),
+        fetchProfessionals().then(() => { renderProfessionals(); renderCategories(); renderDashboard(); updateCounters(); }),
+        fetchFeedbacks().then(() => { renderFeedbacks(); renderDashboard(); updateCounters(); }),
+        fetchNotifications().then(() => { if (typeof renderPushNotifications === 'function') renderPushNotifications(); updateCounters(); })
       ]);
+
+      // Garante vínculo entre professionals e state.users caso o join venha parcial
+      if (state.professionals.length > 0 && state.users.length > 0) {
+        state.professionals.forEach(p => {
+          if (!p.profiles && p.profile_id) {
+            p.profiles = state.users.find(u => u.id === p.profile_id) || null;
+          }
+        });
+      }
 
       renderDashboard();
       renderBanners();
@@ -240,25 +281,19 @@
 
   // 1. Banners
   async function fetchBanners() {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/banners?order=sort_order.asc,created_at.desc`, {
+    const data = await fetchJsonWithRetry(`${SUPABASE_URL}/rest/v1/banners?order=sort_order.asc,created_at.desc`, {
       headers: getHeaders()
     });
-    if (res.ok) {
-      state.banners = await res.json();
-    } else {
-      console.warn('Tabela banners ainda vazia ou inacessível via anon key');
-      state.banners = [];
-    }
+    state.banners = Array.isArray(data) ? data : [];
   }
 
   // 2. Profissionais (com join em profiles e categories)
   async function fetchProfessionals() {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/professional_profiles?select=*,profiles(*),categories(name,slug)&order=created_at.desc`, {
+    const data = await fetchJsonWithRetry(`${SUPABASE_URL}/rest/v1/professional_profiles?select=*,profiles(id,full_name,email,phone_whatsapp,avatar_url,city,state,neighborhood,is_verified,role),categories(name,slug)&order=created_at.desc`, {
       headers: getHeaders()
     });
-    if (res.ok) {
-      const raw = await res.json();
-      state.professionals = (raw || []).map(p => ({
+    if (Array.isArray(data)) {
+      state.professionals = data.map(p => ({
         ...p,
         verified: Boolean(p.verified || (p.profiles && p.profiles.is_verified))
       }));
@@ -269,38 +304,26 @@
 
   // 3. Usuários Clientes
   async function fetchUsers() {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/profiles?order=created_at.desc`, {
+    const data = await fetchJsonWithRetry(`${SUPABASE_URL}/rest/v1/profiles?select=id,full_name,email,phone_whatsapp,avatar_url,role,city,state,neighborhood,is_verified,created_at&order=created_at.desc`, {
       headers: getHeaders()
     });
-    if (res.ok) {
-      state.users = await res.json();
-    } else {
-      state.users = [];
-    }
+    state.users = Array.isArray(data) ? data : [];
   }
 
   // 4. Categorias
   async function fetchCategories() {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/categories?order=name.asc`, {
+    const data = await fetchJsonWithRetry(`${SUPABASE_URL}/rest/v1/categories?order=name.asc`, {
       headers: getHeaders()
     });
-    if (res.ok) {
-      state.categories = await res.json();
-    } else {
-      state.categories = [];
-    }
+    state.categories = Array.isArray(data) ? data : [];
   }
 
   // 5. Assinaturas PRO
   async function fetchSubscriptions() {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/pro_subscriptions?select=*,professional_profiles(*,profiles(full_name,email,phone_whatsapp))&order=created_at.desc`, {
+    const data = await fetchJsonWithRetry(`${SUPABASE_URL}/rest/v1/pro_subscriptions?select=*,professional_profiles(*,profiles(full_name,email,phone_whatsapp))&order=created_at.desc`, {
       headers: getHeaders()
     });
-    if (res.ok) {
-      state.subscriptions = await res.json();
-    } else {
-      state.subscriptions = [];
-    }
+    state.subscriptions = Array.isArray(data) ? data : [];
   }
 
   // =========================================================
@@ -369,7 +392,7 @@
         dashPros.innerHTML = `<tr><td colspan="3" style="text-align: center; color: #94A3B8; padding: 20px;">Nenhum profissional encontrado.</td></tr>`;
       } else {
         dashPros.innerHTML = recentPros.map(p => {
-          const name = p.profiles ? p.profiles.full_name : 'Profissional';
+          const name = (p.profiles && p.profiles.full_name) || 'Profissional';
       const city = (p.profiles?.city) || (p.service_cities?.[0]) || 'Parauapebas';
       const stateUf = (p.profiles?.state) || 'PA';
       const neigh = (p.profiles?.neighborhood) ? p.profiles.neighborhood : '';
@@ -768,7 +791,7 @@
     }
 
     tbody.innerHTML = list.map(p => {
-      const name = p.profiles ? p.profiles.full_name : 'Profissional';
+      const name = (p.profiles && p.profiles.full_name) || 'Profissional';
       const city = (p.profiles && p.profiles.city) || (p.service_cities && p.service_cities[0]) || 'Parauapebas';
       const stateUf = (p.profiles && p.profiles.state) || 'PA';
       const neigh = (p.profiles && p.profiles.neighborhood) ? p.profiles.neighborhood : '';
